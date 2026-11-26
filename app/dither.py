@@ -14,6 +14,8 @@
 - 另加 2 行工作区，供处理当前行/下一行时使用；
 - 续算起始行 = 不早于最早改动行的最近检查点（floor32(e)），
   距最早改动行至多 31 行，满足“最多回到最早改动行之前 31 行”。
+- 续算可以早停在任意行（不限于检查点），之后用 :func:`dither_continue`
+  接着算到图底，结果与一次算完逐位一致。
 """
 
 from __future__ import annotations
@@ -127,16 +129,22 @@ class RollingErrorBuffer:
         return work
 
     def clear_all_after(self, keep_row: int) -> None:
-        """续算前重置：保留 ``keep_row`` 的入流误差，其余行全部清零。
+        """续算前重置：保留 ``keep_row`` 的入流及其上方检查点。
 
-        ``keep_row`` 必须是检查点行。当 keep_row > 0 时，其内容是上一轮
-        由未改动的上方行扩散下来的有效入流，予以保留；keep_row == 0 时
-        图顶没有上方行，入流必须为零，同样清零。其下所有检查点与工作区
-        都将在续算中重建。
+        ``keep_row`` 必须是检查点行。
+
+        - ``keep_row`` 之上（含更早的检查点）的行都没有改动，其检查点
+          仍是本稿的有效入流快照，**必须保留**；否则后续若又改到更靠上
+          的行，就会从一个被误清空的检查点起步，结果无法与从头重算一致。
+        - ``keep_row`` 本身的入流同样有效（keep_row > 0 时由未改动的上方
+          行扩散而来）；keep_row == 0 时图顶没有上方行，入流必须为零。
+        - ``keep_row`` 之下的检查点与工作区都将在续算中重建，先清零。
         """
 
         for k in range(self.slots):
             logical = k * BLOCK
+            if logical < keep_row:
+                continue
             if logical == keep_row and keep_row != 0:
                 continue
             self._buf[k].fill(0.0)
@@ -243,20 +251,45 @@ def dither_resume(
     changed_rows: set[int],
     cached_err: RollingErrorBuffer,
     out: np.ndarray,
+    stop_row: int | None = None,
 ) -> tuple[int, np.ndarray]:
-    """按新强制色从检查点续算。
+    """按新强制色从检查点续算，可选提前收工。
 
     1. 取 floor32(最早改动行) 作为续算起始检查点（回退不超过 31 行）；
-    2. 保留该检查点的入流误差（由未改动的上方行扩散而来，仍然有效），
-       清空其下所有误差行；
-    3. 从检查点重新抖动到图底，输出与从头重算逐像素一致。
+    2. 保留该检查点及其上方的入流误差，清空其下所有误差行；
+    3. 从检查点重新抖动；``stop_row`` 为 None 时抖到图底，否则只抖到
+       ``max(start, min(stop_row, H))``。
+
+    返回 ``(起始检查点, out)``。``stop_row`` 只决定本次算多远；同一误差
+    缓存随后用 :func:`dither_continue` 接着抖到图底，与一次算完逐位一致。
     """
 
     height = gray.shape[0]
     start = resume_checkpoint(changed_rows)
     cached_err.clear_all_after(keep_row=start)
-    dither_range(gray, new_force, cached_err, start, height, out)
+    end = computed_end(height, start, stop_row)
+    dither_range(gray, new_force, cached_err, start, end, out)
     return start, out
+
+
+def computed_end(height: int, start_row: int, stop_row: int | None) -> int:
+    """续算实际抖动到的行（闭开区间端点）：不早于起始检查点、不晚于图底。"""
+
+    if stop_row is None:
+        return height
+    return max(start_row, min(int(stop_row), height))
+
+
+def dither_continue(
+    gray: np.ndarray,
+    force: np.ndarray,
+    cached_err: RollingErrorBuffer,
+    out: np.ndarray,
+    start_row: int,
+) -> None:
+    """从 ``start_row`` 接着抖到图底（不清缓存，供提前收工后续算）。"""
+
+    dither_range(gray, force, cached_err, start_row, gray.shape[0], out)
 
 
 def first_changed_point(
@@ -279,3 +312,34 @@ def strip_changed(
     """条带内是否存在任何网点变色。"""
 
     return first_changed_point(old_out, new_out, top, bottom) is not None
+
+
+def strip_first_change(
+    old_out: np.ndarray,
+    new_out: np.ndarray,
+    top: int,
+    bottom: int,
+    computed_rows: int,
+) -> tuple[int, int] | None:
+    """已算到的条带部分内首个变色点。
+
+    与 :func:`first_changed_point` 相同，但只扫描 ``[top, min(bottom,
+    computed_rows))``——早停检查时条带末行可能还没算到。
+    """
+
+    return first_changed_point(old_out, new_out, top, min(bottom, computed_rows))
+
+
+def check_row_for_strips(
+    strips: list[tuple[int, int]], height: int
+) -> int:
+    """换稿检查的停算行：最靠下已打样条带的末行（闭开端点）。
+
+    没有条带时返回图高（无需保护已打样区域，直接算完整）；条带末行
+    超过图高时截到图高。抖动 ``[start, 该行)`` 即已处理每个条带的末行，
+    足以判定全部条带有无变色，不会再多算一行。
+    """
+
+    if not strips:
+        return height
+    return min(height, max(bottom for _, bottom in strips))

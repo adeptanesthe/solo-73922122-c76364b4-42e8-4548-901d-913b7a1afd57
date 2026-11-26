@@ -8,6 +8,7 @@ from __future__ import annotations
 import io
 import os
 import sys
+import time
 
 import numpy as np
 from PIL import Image
@@ -16,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.server import app  # noqa: E402
 from app import session as S  # noqa: E402
+from app import dither as D  # noqa: E402
 from tests.test_engine import reference_dither  # noqa: E402
 
 client = app.test_client()
@@ -112,14 +114,34 @@ def test_full_workflow() -> None:
     viol = data["result"]["violations"]
     check("给出首个变色点且在条带内",
           len(viol) == 1 and viol[0]["first_point"][0] < 40)
+    check("拒绝时检查只算到最靠下条带末行 40",
+          data["result"]["checked_rows"] == 40)
     check("拒绝后仍只有第0稿（旧稿保留）",
           len(data["session"]["revisions"]) == 1)
     # 旧稿强制色仍为空
     check("旧稿强制色保留（仍为0个）",
           data["session"]["revisions"][0]["force"]["total"] == 0)
-    # 被拒候选稿预览可取
+    # 未点开预览前不会生成整图差异图
+    check("被拒候选稿预览按需生成（初始 idle）",
+          data["session"]["pending"]["preview"]["status"] == "idle")
+    r = client.get(f"/api/session/{sid}/pending/image")
+    check("未请求预览时差异图返回 409", r.status_code == 409)
+    # 点开“被拒候选稿” → 生成整图预览（轮询直到就绪）
+    r = client.post(f"/api/session/{sid}/pending/preview")
+    check("请求预览 200/202", r.status_code == 200)
+    deadline = time.time() + 20
+    status = None
+    while time.time() < deadline:
+        status = client.get(f"/api/session/{sid}/pending/preview").get_json()
+        if status["status"] in ("ready", "error"):
+            break
+        time.sleep(0.02)
+    check("预览最终就绪", status is not None and status["status"] == "ready")
     pr_resp = client.get(f"/api/session/{sid}/pending/image")
     check("被拒候选稿预览可下载", pr_resp.status_code == 200)
+    img = np.array(Image.open(io.BytesIO(pr_resp.data)).convert("RGBA"))
+    check("预览图标出全部变色网点（含绿色）",
+          int(((img[:, :, 0] < 60) & (img[:, :, 1] > 180)).sum()) > 0)
 
     # 缓存可回退验证：再做一次安全区改色，续算结果仍须等于从头重算
     # 安全区：第 90 行附近（条带之外），且挑一个实际翻转的像素
@@ -177,6 +199,200 @@ def test_full_workflow() -> None:
     check("删除条带 200", r.status_code == 200 and r.get_json()["strips"] == [])
 
 
+def test_multi_strip_and_preview_rules() -> None:
+    """多条带首个变色点、按需预览、迟到预览不覆盖新结果。"""
+
+    print("test_multi_strip_and_preview_rules")
+    h = w = 128
+    gray = np.full((h, w), 128, dtype=np.uint8)
+    r = client.post("/api/upload",
+                    data={"image": (io.BytesIO(png_upload_bytes(gray)), "g.png")},
+                    content_type="multipart/form-data")
+    sid = r.get_json()["session_id"]
+
+    # 两条已打样条带：第 1–32 行、第 65–96 行
+    client.post(f"/api/session/{sid}/strips",
+                json={"top_line": 1, "bottom_line": 32, "label": "上段"})
+    client.post(f"/api/session/{sid}/strips",
+                json={"top_line": 65, "bottom_line": 96, "label": "下段"})
+
+    # 在条带内部（第 70 行）强制黑：误差向下扩散，下段必然变色，上段不受影响
+    r = client.post(f"/api/session/{sid}/force",
+                    json={"x0": 10, "y0": 70, "x1": 11, "y1": 71, "mode": "black"})
+    data = r.get_json()
+    check("条带内改色被拒绝", data["result"]["accepted"] is False)
+    check("检查只算到最靠下条带末行 96", data["result"]["checked_rows"] == 96)
+    violations = data["result"]["violations"]
+    check("只报告受影响的条带（下段）", len(violations) == 1)
+    check("受影响条带为下段", violations[0]["label"] == "下段")
+    check("首个变色点落在下段内",
+          65 <= violations[0]["first_point"][0] < 96)
+    check("拒绝后旧稿保留（仅第0稿）", len(data["session"]["revisions"]) == 1)
+    check("预览尚未生成（idle）",
+          data["session"]["pending"]["preview"]["status"] == "idle")
+    pending_a = S.get_session(sid).pending
+    token_a = pending_a.token
+
+    # 后续改稿（条带之外、且起算点在条带之下）→ 接受，清除旧 pending
+    r = client.post(f"/api/session/{sid}/force",
+                    json={"x0": 5, "y0": 120, "x1": 6, "y1": 121, "mode": "black"})
+    data2 = r.get_json()
+    check("后一次改稿被接受", data2["result"]["accepted"] is True)
+    check("接受时候选稿算完整（computed_rows=图高）",
+          data2["result"]["computed_rows"] == h)
+    check("后续改稿后旧 pending 被清除", data2["session"]["pending"] is None)
+    current_after = S.current_revision(S.get_session(sid))
+    expect, _ = D.dither_full(gray, current_after.force)
+    check("接受稿与从头扩散逐像素一致", np.array_equal(expect, current_after.out))
+
+    # 迟到的预览任务此时才跑完：不得把旧候选写回，也不得改变当前稿
+    S._run_pending_preview(S.get_session(sid), pending_a, token_a)
+    check("迟到的预览被丢弃（pending 仍为空）", S.get_session(sid).pending is None)
+    r = client.get(f"/api/session/{sid}/pending/image")
+    check("迟到的预览不提供图片（404）", r.status_code == 404)
+    check("迟到的预览未改动当前稿",
+          S.current_revision(S.get_session(sid)) is current_after)
+
+    # 再制造一次被拒候选，验证预览基准是“该次改稿前”的成稿
+    r = client.post(f"/api/session/{sid}/force",
+                    json={"x0": 10, "y0": 74, "x1": 11, "y1": 75, "mode": "black"})
+    check("条带内改色再次被拒绝", r.get_json()["result"]["accepted"] is False)
+    sess = S.get_session(sid)
+    base_before = S.current_revision(sess).out.copy()
+    pending_b = sess.pending
+    check("记录第二次被拒候选", pending_b is not None)
+    S.request_pending_preview(sess)
+    pending_b.preview_thread.join(timeout=30)
+    ready = S.pending_preview_image(sess)
+    check("预览可用", ready is not None)
+    if ready is not None:
+        token, preview_base, candidate, points = ready
+        check("预览令牌与候选一致", token == pending_b.token)
+        check("预览基准=该次改稿前成稿", np.array_equal(preview_base, base_before))
+        check("预览候选与从头扩散一致",
+              np.array_equal(candidate, D.dither_full(gray, pending_b.new_force)[0]))
+        check("预览标出全部变色网点（不只条带内）",
+              int((preview_base != candidate).sum()) > 0)
+        check("首个变色点数量=受影响条带数", len(points) == len(pending_b.violations))
+        r = client.get(f"/api/session/{sid}/pending/image?token={token}")
+        check("带正确令牌可取预览图", r.status_code == 200)
+        r = client.get(f"/api/session/{sid}/pending/image?token={token - 1}")
+        check("带过期令牌被拒（409）", r.status_code == 409)
+
+    # 后续改稿被拒绝时产生新候选：新候选的预览不得被旧预览顶替
+    token_b = pending_b.token
+    r = client.post(f"/api/session/{sid}/force",
+                    json={"x0": 12, "y0": 80, "x1": 13, "y1": 81, "mode": "black"})
+    check("新候选改色被拒绝", r.get_json()["result"]["accepted"] is False)
+    pending_c = S.get_session(sid).pending
+    check("pending 已替换为新候选", pending_c is not None and pending_c.token != token_b)
+    S._run_pending_preview(S.get_session(sid), pending_b, token_b)
+    check("旧候选的迟到预览未覆盖新候选",
+          S.get_session(sid).pending is pending_c)
+    check("新候选预览状态未被旧预览改写",
+          pending_c.preview_status == "idle")
+
+
+def test_each_affected_strip_reports_first_point() -> None:
+    """误差向下扩散波及两段条带时，每段都报出各自的首个变色点。"""
+
+    print("test_each_affected_strip_reports_first_point")
+    h = w = 128
+    gray = np.full((h, w), 128, dtype=np.uint8)
+    r = client.post("/api/upload",
+                    data={"image": (io.BytesIO(png_upload_bytes(gray)), "g.png")},
+                    content_type="multipart/form-data")
+    sid = r.get_json()["session_id"]
+    client.post(f"/api/session/{sid}/strips",
+                json={"top_line": 1, "bottom_line": 32, "label": "上段"})
+    client.post(f"/api/session/{sid}/strips",
+                json={"top_line": 65, "bottom_line": 96, "label": "下段"})
+
+    # 第 5 行强制白会把误差一路向下传，两段条带都会变色
+    r = client.post(f"/api/session/{sid}/force",
+                    json={"x0": 10, "y0": 5, "x1": 11, "y1": 6, "mode": "white"})
+    res = r.get_json()["result"]
+    check("两段条带均被报告",
+          res["accepted"] is False and len(res["violations"]) == 2)
+    by_label = {v["label"]: v for v in res["violations"]}
+    check("上段首个变色点在上段内",
+          0 <= by_label["上段"]["first_point"][0] < 32)
+    check("下段首个变色点在下段内",
+          64 <= by_label["下段"]["first_point"][0] < 96)
+    check("检查只算到最靠下条带末行 96", res["checked_rows"] == 96)
+
+    # 首个变色点确为该段行优先扫描的第一个变色像素
+    sess = S.get_session(sid)
+    base = S.current_revision(sess).out
+    cand = D.dither_full(gray, sess.pending.new_force)[0]
+    for v in res["violations"]:
+        top, bottom = v["top"], v["bottom"]
+        r0, c0 = v["first_point"]
+        expect = None
+        for rr in range(top, bottom):
+            cols = np.nonzero(base[rr] != cand[rr])[0]
+            if cols.size:
+                expect = (rr, int(cols[0]))
+                break
+        check(f"{v['label']} 首个变色点=行优先第一个差异像素",
+              expect == (r0, c0))
+        check(f"{v['label']} 首个变色点位于该条带内", top <= r0 < bottom)
+
+
+def test_preview_does_not_block_edits() -> None:
+    """生成整图预览时，后续改稿请求无需等预览算完。"""
+
+    print("test_preview_does_not_block_edits")
+    h, w = 1024, 1024
+    rng = np.random.default_rng(5)
+    gray = np.clip(
+        rng.integers(40, 220, (h, w)) + 30 * np.sin(np.arange(w)[None, :] / 5.0),
+        0, 255,
+    ).astype(np.uint8)
+    r = client.post("/api/upload",
+                    data={"image": (io.BytesIO(png_upload_bytes(gray)), "big.png")},
+                    content_type="multipart/form-data")
+    sid = r.get_json()["session_id"]
+    client.post(f"/api/session/{sid}/strips",
+                json={"top_line": 1, "bottom_line": 64, "label": "首条"})
+
+    # 条带内改色 → 拒绝，得到 pending
+    r = client.post(f"/api/session/{sid}/force",
+                    json={"x0": 100, "y0": 30, "x1": 101, "y1": 31, "mode": "black"})
+    check("大图条带内改色被拒绝", r.get_json()["result"]["accepted"] is False)
+    check("大图拒绝只算到第 64 行", r.get_json()["result"]["checked_rows"] == 64)
+
+    sess = S.get_session(sid)
+    # 让预览每段停一下，确保它不会瞬间跑完
+    S._preview_step_hook = lambda _sess, _p: time.sleep(0.05)
+    try:
+        S.request_pending_preview(sess)
+        pending = sess.pending
+        check("预览进入运行状态",
+              pending.preview_status in ("queued", "running"))
+        steps = len(range(pending.resume_start, h, S.preview_step_rows(w)))
+        # 立即发起后续改稿（无条带区域），测它是否要等预览
+        t0 = time.perf_counter()
+        r = client.post(f"/api/session/{sid}/force",
+                        json={"x0": 900, "y0": 1000, "x1": 901, "y1": 1001,
+                              "mode": "black"})
+        elapsed = time.perf_counter() - t0
+        dt_preview = steps * 0.05
+        check("后续改稿成功返回", r.status_code == 200)
+        check(f"后续改稿无需等预览算完（{elapsed:.2f}s < 预览约 {dt_preview:.1f}s）",
+              elapsed < dt_preview)
+        # 改稿结果到达时预览不可能已经算完（它被作废，状态不会是 ready）
+        check("改稿返回时整图预览尚未完成",
+              pending.preview_status != "ready")
+        check("新结果已生效且旧预览不再挂起",
+              S.get_session(sid).pending is None)
+    finally:
+        S._preview_step_hook = None
+        # 预览线程会在下一段发现 pending 已变而自行退出
+        if pending.preview_thread is not None:
+            pending.preview_thread.join(timeout=10)
+
+
 def test_sample_endpoint() -> None:
     print("test_sample_endpoint")
     r = client.post("/api/sample")
@@ -196,6 +412,9 @@ def test_bad_session() -> None:
 if __name__ == "__main__":
     test_upload_validation()
     test_full_workflow()
+    test_multi_strip_and_preview_rules()
+    test_each_affected_strip_reports_first_point()
+    test_preview_does_not_block_edits()
     test_sample_endpoint()
     test_bad_session()
     print(f"\nAPI 测试完成：{PASS} 通过，{FAIL} 失败")

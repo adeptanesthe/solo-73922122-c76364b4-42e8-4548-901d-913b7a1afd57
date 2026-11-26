@@ -132,6 +132,7 @@
       <button data-view="pending">被拒候选稿</button>
     </div>
     <div id="messages"></div>
+    <div id="viewHint" class="muted" style="font-size:12px;margin-bottom:8px;"></div>
     <div class="canvas-wrap" id="canvasWrap">
       <canvas id="canvas"></canvas>
       <canvas id="overlay" class="overlay"></canvas>
@@ -150,6 +151,16 @@ let state = null;
 let view = "out";
 let imgCache = {};
 let drag = null;
+// 每次改稿/刷新递增；迟到的预览轮询或图片响应凭它作废，绝不覆盖新结果
+let viewEpoch = 0;
+let previewTimer = null;
+let previewResolve = null;
+
+// 作废正在进行的预览轮询（新改稿结果到达或切图时调用）
+function cancelPreviewPoll() {
+  if (previewTimer) { clearTimeout(previewTimer); previewTimer = null; }
+  if (previewResolve) { const r = previewResolve; previewResolve = null; r("stale"); }
+}
 
 function msg(kind, html) {
   const el = document.createElement("div");
@@ -175,6 +186,8 @@ async function loadImage(url) {
 
 async function refresh(sess) {
   state = sess || (await api("/api/session/" + state.session_id));
+  viewEpoch++;
+  cancelPreviewPoll();
   const sid = state.session_id;
   $("imgInfo").innerHTML =
     `尺寸 <b>${state.width} × ${state.height}</b> · 会话 <code>${sid.slice(0,8)}</code>`;
@@ -207,31 +220,101 @@ async function refresh(sess) {
 
 async function drawView() {
   if (!state) return;
+  const epoch = viewEpoch;
   const sid = state.session_id;
   const urls = {
     gray: `/api/session/${sid}/image/gray`,
     out: `/api/session/${sid}/image/out`,
     force: `/api/session/${sid}/image/force`,
-    pending: `/api/session/${sid}/pending/image`,
   };
   const cv = $("canvas"), ov = $("overlay");
   cv.width = ov.width = state.width;
   cv.height = ov.height = state.height;
   const ctx = cv.getContext("2d");
   ctx.clearRect(0, 0, cv.width, cv.height);
-  let key = view;
+
+  const drawBase = async (url) => {
+    try {
+      if (!imgCache[url]) imgCache[url] = await loadImage(url);
+      if (epoch !== viewEpoch) return;
+      ctx.drawImage(imgCache[url], 0, 0);
+    } catch (e) {
+      if (!imgCache.out) imgCache.out = await loadImage(urls.out);
+      if (epoch !== viewEpoch) return;
+      ctx.drawImage(imgCache.out, 0, 0);
+    }
+  };
+
   if (view === "pending" && !state.pending) {
-    msg("info", "当前没有被拒绝的候选稿，显示二值成稿。");
-    key = "out";
+    $("viewHint").textContent = "当前没有被拒绝的候选稿，显示二值成稿。";
+    await drawBase(urls.out);
+    drawOverlay();
+    return;
   }
-  try {
-    if (!imgCache[key]) imgCache[key] = await loadImage(urls[key]);
-    ctx.drawImage(imgCache[key], 0, 0);
-  } catch (e) {
-    if (!imgCache.out) imgCache.out = await loadImage(urls.out);
-    ctx.drawImage(imgCache.out, 0, 0);
+
+  if (view !== "pending") {
+    $("viewHint").textContent = "";
+    await drawBase(urls[view]);
+    drawOverlay();
+    return;
   }
+
+  // 「被拒候选稿」：先显示成稿，再按需生成整图差异预览
+  await drawBase(urls.out);
   drawOverlay();
+  $("viewHint").textContent = "正在生成整图差异预览…";
+  const status = await ensurePendingPreview(epoch);
+  if (epoch !== viewEpoch) return;  // 期间已有新改稿结果，放弃本次绘制
+  if (status === "ready") {
+    try {
+      const bmp = await loadImage(
+        `/api/session/${sid}/pending/image?t=${state.pending.token}`);
+      if (epoch !== viewEpoch) return;
+      ctx.drawImage(bmp, 0, 0);
+    } catch (e) {
+      $("viewHint").textContent = "差异预览暂不可用，显示二值成稿。";
+      return;
+    }
+  }
+  $("viewHint").textContent = status === "ready"
+    ? "整图差异预览：绿色为全部变色网点，橙十字为各条带首个变色点。"
+    : (status || "差异预览生成中…");
+  drawOverlay();
+}
+
+// 点开“被拒候选稿”时才请求整图预览；返回 "ready" 或提示文本
+async function ensurePendingPreview(epoch) {
+  const p = state.pending;
+  if (p.preview && p.preview.status === "ready") return "ready";
+  try {
+    await api(`/api/session/${state.session_id}/pending/preview`, { method: "POST" });
+  } catch (e) { return "差异预览暂不可用。"; }
+  if (epoch !== viewEpoch) return "";
+  // 轮询状态；期间可继续框选改色，新结果会让 epoch 失效并停止轮询
+  const status = await new Promise((resolve) => {
+    previewResolve = resolve;
+    const tick = async () => {
+      previewTimer = null;
+      if (epoch !== viewEpoch || !state.pending) { finish("stale"); return; }
+      try {
+        const st = await api(`/api/session/${state.session_id}/pending/preview`);
+        if (epoch !== viewEpoch || !state.pending) { finish("stale"); return; }
+        if (st.status === "ready") { finish("ready"); return; }
+        if (st.status === "error") { finish("预览生成失败：" + (st.error || "未知错误")); return; }
+      } catch (e) { /* 继续轮询 */ }
+      if (epoch !== viewEpoch || !state.pending) { finish("stale"); return; }
+      previewTimer = setTimeout(tick, 350);
+    };
+    const finish = (v) => {
+      if (previewResolve !== resolve) return;  // 已被 cancelPreviewPoll 结算
+      previewResolve = null;
+      if (previewTimer) { clearTimeout(previewTimer); previewTimer = null; }
+      resolve(v);
+    };
+    tick();
+  });
+  if (status === "ready" && state.pending) state.pending.preview = { status: "ready" };
+  return status === "stale" ? "" : status;
 }
 
 function drawOverlay() {
@@ -315,29 +398,34 @@ window.addEventListener("mouseup", async () => {
     if (r.accepted) {
       msg("ok", `✅ 新稿已接受：续算起点第 <b>${r.resume_start}</b> 行（0基），` +
         `改动行 ${r.changed_rows.join(", ")}，所有已打样条带均未变色。`);
-      view = "out";
+      switchView("out");
     } else if (r.violations && r.violations.length) {
-      msg("bad", "⛔ 换稿被拒绝：已打样条带内出现网点变色，<b>旧稿及其强制色已保留</b>。<br/>" +
+      msg("bad", "⛔ 换稿被拒绝：已打样条带内出现网点变色，<b>旧稿及其强制色已保留</b>。" +
+        `（检查只算到第 <b>${r.checked_rows}</b> 行）<br/>` +
         r.violations.map(v =>
           `· ${v.label}（行 ${v.top + 1}–${v.bottom}）首个变色点：` +
           `第 ${v.first_point[0] + 1} 行 第 ${v.first_point[1] + 1} 列`).join("<br/>") +
-        `<br/>可切换到「被拒候选稿」页签查看绿色变色区域与橙色标记。`);
-      view = "pending";
+        `<br/>点开「被拒候选稿」页签才会生成整图差异预览，可与该次改稿前的成稿对照全部变色网点。`);
+      switchView("out");
     } else {
       msg("info", r.note || "强制色无实际变化。");
+      await drawView();
     }
-    await drawView();
   } catch (e) { msg("bad", e.message); }
 });
 
 document.querySelectorAll(".tabs button").forEach(btn => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll(".tabs button").forEach(b => b.classList.remove("active"));
-    btn.classList.add("active");
-    view = btn.dataset.view;
-    drawView();
-  });
+  btn.addEventListener("click", () => switchView(btn.dataset.view));
 });
+
+function switchView(next) {
+  view = next;
+  document.querySelectorAll(".tabs button").forEach(b =>
+    b.classList.toggle("active", b.dataset.view === next));
+  viewEpoch++;          // 作废上一个页签仍在进行的预览轮询/绘制
+  cancelPreviewPoll();
+  drawView();
+}
 
 $("file").addEventListener("change", async (e) => {
   const f = e.target.files[0];
@@ -347,7 +435,7 @@ $("file").addEventListener("change", async (e) => {
     const data = await api("/api/upload", { method: "POST", body: fd });
     await refresh(data);
     msg("ok", "上传成功，已生成第 0 稿（从头 Floyd–Steinberg 抖动）。");
-    view = "out"; await drawView();
+    switchView("out");
   } catch (err) { msg("bad", err.message); }
 });
 
@@ -355,9 +443,9 @@ $("btnSample").addEventListener("click", async () => {
   try {
     const data = await api("/api/sample", { method: "POST" });
     await refresh(data);
-    msg("ok", "已载入样图。建议流程：先登记条带（如第 1–64 行），再在条带下方框选强制黑/白，" +
+    msg("ok", "已载入样图。建议流程：先登记条带（如第 1–64 行），再在条带内部框选强制黑/白，" +
       "观察误差扩散如何波及条带并触发拒绝；在条带影响区之外改色则可正常换稿。");
-    view = "out"; await drawView();
+    switchView("out");
   } catch (err) { msg("bad", err.message); }
 });
 

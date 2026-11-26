@@ -222,6 +222,107 @@ def test_strip_detection() -> None:
 
 
 
+def test_resume_upward_after_downward() -> None:
+    """先改靠下、再改靠上：上方检查点必须仍然有效。"""
+
+    print("test_resume_upward_after_downward")
+    h, w = 200, 64
+    gray = random_gray(h, w, 1)
+    f0 = np.zeros((h, w), dtype=np.uint8)
+    out0, buf = D.dither_full(gray, f0)
+
+    f1 = f0.copy()
+    f1[150, 10] = 1
+    out1 = out0.copy()
+    D.dither_resume(gray, f1, {150}, buf, out1)
+    expect1, _ = D.dither_full(gray, f1)
+    check("第一次（靠下）续算与从头一致", np.array_equal(expect1, out1))
+
+    # 随后改到更靠上的行（不同检查点块）
+    f2 = f1.copy()
+    f2[40, 10] = 1
+    out2 = out1.copy()
+    D.dither_resume(gray, f2, {40}, buf, out2)
+    expect2, _ = D.dither_full(gray, f2)
+    check("第二次（靠上）续算与从头一致", np.array_equal(expect2, out2))
+
+    # 三轮交错改稿（向上、向下交替）仍逐像素一致
+    force = f2.copy()
+    out = out2.copy()
+    for row in (10, 170, 70, 190, 33):
+        force[row, 20] = 1 if force[row, 20] != 1 else 2
+        out = out.copy()
+        D.dither_resume(gray, force, {row}, buf, out)
+        expect, _ = D.dither_full(gray, force)
+        check(f"交错改稿行{row}后仍逐像素一致", np.array_equal(expect, out))
+
+
+def test_early_stop_resume_identity() -> None:
+    """早停到条带末行再继续：与一次算完逐像素一致，且不多算一行。"""
+
+    print("test_early_stop_resume_identity")
+    h, w = 256, 96
+    gray = random_gray(h, w, 9)
+    old_force = np.zeros((h, w), dtype=np.uint8)
+    old_out, buf = D.dither_full(gray, old_force)
+
+    new_force = old_force.copy()
+    new_force[100, 40] = 1
+    expect, _ = D.dither_full(gray, new_force)
+
+    work_err = D.RollingErrorBuffer(w, h)
+    work_err._buf = buf._buf.copy()
+    work_err._ws = dict(buf._ws)
+    work_err._ws_order = list(buf._ws_order)
+    out = old_out.copy()
+
+    stop = 128   # 假设最靠下条带末行为第 128 行（闭开端点）
+    start, _ = D.dither_resume(gray, new_force, {100}, work_err, out, stop_row=stop)
+    check(f"早停起算点={start} 落在改动行之前 31 行内", 0 <= 100 - start <= 31)
+    check(f"早停确实只算到第 {stop} 行", D.computed_end(h, start, stop) == stop)
+    check("早停后条带及其上方区域已与从头一致",
+          np.array_equal(expect[:stop], out[:stop]))
+    check("早停时条带下方尚未计算（仍为旧稿值）",
+          np.array_equal(old_out[stop:], out[stop:]))
+
+    D.dither_continue(gray, new_force, work_err, out, stop)
+    check("从早停行继续到图底后全图逐像素一致", np.array_equal(expect, out))
+
+    # 早停行不是检查点（如 100）时也必须一致
+    out2 = old_out.copy()
+    work_err2 = D.RollingErrorBuffer(w, h)
+    work_err2._buf = buf._buf.copy()
+    work_err2._ws = dict(buf._ws)
+    work_err2._ws_order = list(buf._ws_order)
+    D.dither_resume(gray, new_force, {100}, work_err2, out2, stop_row=100)
+    D.dither_continue(gray, new_force, work_err2, out2, 100)
+    check("非检查点行早停后续算仍逐像素一致", np.array_equal(expect, out2))
+
+    # stop_row 早于起始检查点时，本次不计算任何行
+    out3 = old_out.copy()
+    work_err3 = D.RollingErrorBuffer(w, h)
+    work_err3._buf = buf._buf.copy()
+    work_err3._ws = dict(buf._ws)
+    work_err3._ws_order = list(buf._ws_order)
+    start3, _ = D.dither_resume(gray, new_force, {100}, work_err3, out3, stop_row=32)
+    check("stop_row 早于起算点时起算点不动、不算多余行",
+          start3 == 96 and np.array_equal(old_out, out3))
+    D.dither_continue(gray, new_force, work_err3, out3, start3)
+    check("该情形继续到图底仍一致", np.array_equal(expect, out3))
+
+
+def test_strip_check_row() -> None:
+    print("test_strip_check_row")
+    check("无条带时检查停到图底", D.check_row_for_strips([], 256) == 256)
+    check("条带末行 64 → 只需算到 64",
+          D.check_row_for_strips([(0, 64)], 256) == 64)
+    check("多条带取最靠下末行",
+          D.check_row_for_strips([(0, 64), (100, 130), (5, 20)], 256) == 130)
+    check("末行超过图高时截到图高",
+          D.check_row_for_strips([(0, 300)], 256) == 256)
+    check("末行 1 → 算到第 1 行", D.check_row_for_strips([(0, 1)], 256) == 1)
+
+
 def test_performance() -> None:
     print("test_performance")
     for h, w in ((512, 512), (1024, 1024)):
@@ -245,6 +346,9 @@ def test_performance() -> None:
 if __name__ == "__main__":
     test_matches_reference()
     test_resume_identity()
+    test_resume_upward_after_downward()
+    test_early_stop_resume_identity()
+    test_strip_check_row()
     test_buffer_budget()
     test_forced_propagation()
     test_strip_detection()
